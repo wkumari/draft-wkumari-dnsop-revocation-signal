@@ -8,7 +8,7 @@ number:
 date:
 consensus: true
 v: 3
-area: "Internet"
+area: "Operations and Management"
 workgroup: "DNS Operations"
 keyword:
  - certificate
@@ -24,6 +24,7 @@ venue:
 author:
   -
     ins: W. Kumari
+    fullname: Warren Kumari
     organization: Google, Inc.
     email: warren@kumari.net
   -
@@ -32,82 +33,175 @@ author:
     email: yrosomakho@zscaler.com
 
 normative:
+  RFC4648:
+  RFC5280:
+  RFC9460:
 
 informative:
-  RFC1881:
+  RFC4033:
+  RFC6960:
+  RFC8484:
 
 ...
 
 --- abstract
 
-Certificate revocation has traditionally been a hard problem to solve.
-This document proposes that a site owner can publish that a certificate
-should no longer be trusted.
+Existing certificate revocation mechanisms, such as Certificate Revocation
+Lists (CRLs) and the Online Certificate Status Protocol (OCSP), are not
+universally deployed or checked. This document defines a new "revoke"
+SvcParamKey for the DNS HTTPS resource record. A domain owner can use it to
+tell clients that a specific certificate, identified by its SHA-256 hash,
+should not be trusted for connections to that name. The mechanism is
+opportunistic and is intended to complement existing revocation methods, not
+replace them.
 
 
 --- middle
 
 # Introduction
 
-Various solution to the certificate revocation problem have been proposed and
-implemented. These include Certificate Revocation Lists (CRLs {CITE}) and OCSP
-({cite}). For various reasons, including privacy, distribution, etc these are
-not universally used.
+Various solutions to the certificate revocation problem have been proposed and
+implemented. These include Certificate Revocation Lists (CRLs) {{RFC5280}} and
+the Online Certificate Status Protocol (OCSP) {{RFC6960}}. For a number of
+reasons, including privacy, scalability, and distribution concerns, these
+mechanisms are not universally used, and many clients do not check them.
 
-This document proposed a new mechanism whereby a site operator can publish, in
-the DNS, that a certificate should not be trusted for a connection.
+This document defines a new mechanism that allows a domain owner to publish, in
+the DNS, that a certificate should not be trusted for connections to that name.
+Clients that support the HTTPS resource record {{RFC9460}} already query it
+before connecting, so this signal adds no extra round trips and does not reveal
+the client's browsing activity to any additional third party.
 
-This does not, and does not claim to completely solve the certificate revocation
-problem, and should instead be thought of as an opportunistic or better than
-nothing security.
+This mechanism does not completely solve the certificate revocation problem,
+and does not claim to. It should be viewed as an opportunistic, "better than
+nothing" improvement.
 
 
 # Conventions and Definitions
 
 {::boilerplate bcp14-tagged}
 
-# Detail
+# The "revoke" SvcParamKey
 
-Many HTTP connections begin with a browser fetching an HTTPS record.
-For example:
+## Overview
 
- www.example.com. HTTPS    1 . alpn="h2,h3"
+Clients that support {{RFC9460}} query the HTTPS resource record before
+connecting to an HTTPS origin. For example:
 
-If example.com were to lose their certificate, for example because one of their
-webservers gets stolen, they may want to signal that it should no longer be trusted.
-In order to do so, they can update their HTTPS record with a new, "revoke" attribute containing the serial number of the certificate that should not be trusted.
+~~~ dns
+www.example.com. 3600 IN HTTPS 1 . alpn="h2,h3"
+~~~
 
- www.example.com. HTTPS    1 . alpn="h2,h3" revoke=123456
+If the private key for one of example.com's certificates is compromised (for
+example, because a web server is stolen), the domain owner may want to tell
+clients to stop trusting that certificate. To do so, they add a "revoke"
+SvcParam to the HTTPS record, containing the SHA-256 hash of the certificate:
 
-When a client fetches the HTTPS record they will see this attribute, and will not trust a certificate for www.example.com with the serial number 123456.
-This gets cached along with the DNS answer for www.example.com. It does not permanently revoke the certificate to prevent a malicious or compromised DNS server from revoking certificates for non-signalling sites. Obviously, a malicious recursive resolver could temporarily block access by falsely claiming that a certificate has been revoked - but this server could already do so by e.g returning 127.0.0.1 as the IP address.
+~~~ dns
+www.example.com. 3600 IN HTTPS 1 . alpn="h2,h3" (
+    revoke="sAck8s39LdqyGpljln816vgmjEg2Cktla85NEaIKWvs=" )
+~~~
+
+A client that receives this record will not accept the certificate with that
+hash for connections to www.example.com.
+
+## Format
+
+The value of the "revoke" SvcParam is a list of one or more certificate
+hashes. Each hash is the SHA-256 digest of the DER encoding of the entire
+certificate, as defined in {{RFC5280}}.
+
+Wire format:
+: The SvcParamValue is a concatenation of one or more 32-octet SHA-256
+  digests. Its length MUST be a non-zero multiple of 32 octets. Clients MUST
+  ignore a "revoke" SvcParam whose length is not a non-zero multiple of 32.
+
+Presentation format:
+: A comma-separated list of digests, each encoded in base64 (Section 4 of
+  {{RFC4648}}), using the value-list format defined in {{RFC9460}}.
+
+Future documents can define additional SvcParamKeys if hash algorithms other
+than SHA-256 are needed.
+
+## Publisher Behavior
+
+A domain owner that wants to revoke a certificate adds its hash to the
+"revoke" SvcParam of every HTTPS record for each name that the certificate
+covers and the domain owner controls.
+
+Publishers SHOULD keep a hash in the "revoke" SvcParam until the revoked
+certificate has expired. Removing it earlier allows clients to trust the
+certificate again once their cached copy of the record expires.
+
+Publishers SHOULD continue to revoke the certificate using existing mechanisms
+(e.g., CRLs and OCSP) as well. This mechanism supplements them.
+
+## Client Behavior
+
+A client that receives an HTTPS RRset containing a "revoke" SvcParam MUST NOT
+accept a certificate whose SHA-256 hash matches any listed value when
+connecting to the name the HTTPS record was retrieved for. If the server
+presents a matching certificate, the client MUST treat it as a certificate
+validation failure and abort the TLS handshake.
+
+The signal applies only to the queried name. It does not affect connections to
+other names, even if the same certificate covers them (for example, as a
+Subject Alternative Name).
+
+A "revoke" SvcParam can only cause a client to reject a certificate. It MUST
+NOT cause a client to accept a certificate that would otherwise fail
+validation.
+
+## Caching
+
+The revocation signal is cached along with the HTTPS RRset and is in effect
+only for the RRset's TTL. Clients MUST NOT keep the revocation after the
+cached RRset expires.
+
+This limit is deliberate. If revocations were permanent, a malicious or
+compromised DNS resolver could permanently revoke certificates for any domain,
+including domains that never use this mechanism. Limiting the revocation to
+the TTL limits the damage to the same window in which the resolver can already
+interfere with the client's connections.
+
 
 # Security Considerations
 
-This solution does not, and does not claim to completely solve the certificate
-revocation problem. An attacker who can control the client's access to the DNS
-will be able to suppress the "revoked" signal. There are mitigation to this as
-well, including DoH to a "trusted" resolver, and DNSSEC (with client-side
-validation), but these are not widely deployed.
+An attacker who can control the client's access to the DNS can suppress the
+"revoke" SvcParam. This is an important limitation: an attacker with a stolen
+private key who is on-path between the client and the server is often also
+able to tamper with the client's DNS traffic. Using DNSSEC {{RFC4033}} with
+client-side validation, or encrypted DNS (e.g., DNS over HTTPS {{RFC8484}}) to
+a trusted resolver, reduces this risk, but neither is universally deployed.
+
+A malicious recursive resolver could add a false "revoke" SvcParam and so
+temporarily block access to a site. This does not give the resolver any new
+capability: it could already deny service by, for example, returning
+127.0.0.1 as the address of the site. The caching limits in
+{{caching}} prevent such a resolver from causing lasting harm.
+
+
+# Privacy Considerations
+
+Clients already query the HTTPS record as part of connection setup, so this
+mechanism adds no new queries and reveals no information to parties other than
+the client's DNS resolver. This differs from OCSP, where the client tells the
+Certificate Authority's OCSP responder which sites it visits.
 
 
 # IANA Considerations
 
-The IANA is requested to add "revoke" to the HTTPS record.
+IANA is requested to add the following entry to the "Service Parameter Keys
+(SvcParamKeys)" registry {{RFC9460}}:
+
+| Number | Name   | Meaning                          | Change Controller | Reference     |
+|--------|--------|----------------------------------|-------------------|---------------|
+| TBD    | revoke | Hashes of revoked certificates   | IETF              | This document |
+
 
 --- back
 
 # Acknowledgments
 {:numbered="false"}
 
-The authors would like to thank the members of the TIPTOP working group for
-their feedback and suggestions on this document, and for their work on the
-broader topic of IP communication in space environments. In addition, the
-authors would sincerely like to thank Kim Davies, John Curran and Geoff Huston
-for helping us understand the history, complexity and sensitivities around IP
-address governance. In addition, we would like to thank the members of the RIPE
-Address Policy Working Group for their feedback and suggestions on this topic.
-One of the authors (Warren) has an awful memory for names and faces, and is
-embarrassed that he can't remember who all he spoke to about this topic, but he
-is grateful to everyone who provided feedback and suggestions - please drop me
-a note and I'll be happy to add you to this list.
+TODO: Add acknowledgments.
